@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.venv/
+.ipynb_checkpoints/
+
+# 量化产物 / 大文件
+logs/
+pipline_logs/
+mem/
+summary_report.txt
+*.pth
+*.safetensors
+*.bin
+
+# 临时
+tmp_blockwise/
+.DS_Store
