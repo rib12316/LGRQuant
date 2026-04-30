@@ -35,6 +35,7 @@ from transformers import AutoTokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from decoupleQ.linear_w2a16 import LinearW2A16  # noqa: E402
+from decoupleQ.linear_w4a16 import LinearW4A16, _prewarm_w4a16  # noqa: E402
 from decoupleQ.decoupleQ_kernels import (  # noqa: E402
     dQ_preprocess_weights_int2_for_weight_only,
 )
@@ -112,7 +113,70 @@ def make_qw2_linear(old_linear: nn.Linear, sd: dict, group_size: int, name: str)
     return layer
 
 
+def make_qw4_linear(old_linear: nn.Linear, sd: dict, group_size: int, name: str):
+    """把一个 nn.Linear 替换成 LinearW4A16（sym，无 zp）。"""
+    in_features = old_linear.in_features
+    out_features = old_linear.out_features
+    has_bias = old_linear.bias is not None
+
+    layer = LinearW4A16(in_features, out_features, has_bias, group_size)
+
+    # weight (int8) —— ckpt 里存 [out, in]，转置为 [in, out]
+    w = sd[f"{name}.weight"]
+    assert w.dtype == torch.int8, f"{name}.weight expected int8, got {w.dtype}"
+    layer.weight = w.t().contiguous()  # [in, out] int8
+
+    # scale（sym 路径下只有 qscale，无 qzero）
+    if f"{name}.weight_qscale" in sd:
+        # ckpt: [out, groups] fp32 -> LinearW4A16 期望 [groups, out] fp16（pack 时会再转）
+        scale = sd[f"{name}.weight_qscale"].cuda().to(torch.float16).t().contiguous()
+        layer.scales = scale
+
+    # bias
+    if has_bias:
+        if f"{name}.bias" in sd:
+            b = sd[f"{name}.bias"]
+        else:
+            b = old_linear.bias.detach()
+        layer.bias = b.cuda().to(torch.float16).contiguous()
+
+    return layer
+
+
+def replace_linear_quantized(model, sd: dict, group_size: int, make_fn):
+    """通用量化层替换：对 model.model.layers 里的 q/k/v/o/gate/up/down 做替换。"""
+    layers = model.model.layers
+    targets = [
+        ("self_attn", "q_proj"),
+        ("self_attn", "k_proj"),
+        ("self_attn", "v_proj"),
+        ("self_attn", "o_proj"),
+        ("mlp", "gate_proj"),
+        ("mlp", "up_proj"),
+        ("mlp", "down_proj"),
+    ]
+    for i, layer in enumerate(layers):
+        for parent, child in targets:
+            full_name = f"model.layers.{i}.{parent}.{child}"
+            if f"{full_name}.weight" not in sd:
+                continue
+            old = getattr(getattr(layer, parent), child)
+            new = make_fn(old, sd, group_size, full_name)
+            setattr(getattr(layer, parent), child, new)
+    return model
+
+
 def replace_linear_with_w2(model, sd: dict, group_size: int):
+    """W2A16 替换（兼容旧入口）。"""
+    return replace_linear_quantized(model, sd, group_size, make_qw2_linear)
+
+
+def replace_linear_with_w4(model, sd: dict, group_size: int):
+    """W4A16 Marlin 替换。"""
+    return replace_linear_quantized(model, sd, group_size, make_qw4_linear)
+
+
+def replace_linear_with_w2_deprecated(model, sd: dict, group_size: int):
     """对 model.model.layers 里的 q/k/v/o/gate/up/down 做替换。"""
     layers = model.model.layers
     targets = [
@@ -168,8 +232,9 @@ def convert_quantizers_to_state_dict(quantizers, asym=True):
 # ---------------------------------------------------------------------------
 # 加载入口
 # ---------------------------------------------------------------------------
-def load_true_quant_model(model_path, ckpt_path, group_size, fp16_main=False):
-    print(f"[Load] true_quant ckpt: {ckpt_path}")
+def load_true_quant_model(model_path, ckpt_path, group_size, kernel="w2",
+                          fp16_main=False):
+    print(f"[Load] true_quant ckpt: {ckpt_path}  kernel={kernel}")
     model = _get_model(model_path)
 
     sd = torch.load(ckpt_path, map_location="cpu")
@@ -182,8 +247,13 @@ def load_true_quant_model(model_path, ckpt_path, group_size, fp16_main=False):
     missing, unexpected = model.load_state_dict(fp_sd, strict=False)
     print(f"  load_state_dict (FP part): missing={len(missing)} unexpected={len(unexpected)}")
 
-    # 2) 用 LinearW2A16 替换 q/k/v/o/gate/up/down
-    replace_linear_with_w2(model, sd, group_size)
+    # 2) 用对应内核替换 q/k/v/o/gate/up/down
+    if kernel == "w2":
+        replace_linear_with_w2(model, sd, group_size)
+    elif kernel == "w4":
+        replace_linear_with_w4(model, sd, group_size)
+    else:
+        raise ValueError(f"unknown kernel: {kernel}")
 
     # 3) 可选：把主干（embed/norm/lm_head 等 nn.Parameter）转成 fp16，
     #    这样 LinearW2A16.forward 内的 bf16<->fp16 cast 直接退化成 no-op。
@@ -199,7 +269,10 @@ def load_true_quant_model(model_path, ckpt_path, group_size, fp16_main=False):
     # 4) 预热：把所有 LinearW2A16 的 int8 -> int2 packed 预处理 + scale/zp/bias
     #    fp16 化都在加载阶段完成，避免第一次 forward 触发 252 次 CPU<->GPU 拷贝
     #    导致 warmup 冷启动慢。
-    _prewarm_w2a16(model)
+    if kernel == "w2":
+        _prewarm_w2a16(model)
+    elif kernel == "w4":
+        _prewarm_w4a16(model)
 
     return model
 
@@ -513,6 +586,8 @@ def main():
     parser.add_argument("--quantizers_path", type=str, default=None)
     parser.add_argument("--group_size", type=int, default=64)
     parser.add_argument("--asym", action="store_true")
+    parser.add_argument("--kernel", choices=["w2", "w4"], default="w2",
+                        help="推理内核: w2=LinearW2A16, w4=LinearW4A16(Marlin)")
 
     # 文本生成
     parser.add_argument("--prompt", type=str, default="who are you?")
@@ -558,13 +633,19 @@ def main():
 
     # 1) 加载模型
     if args.true_quant_path:
-        model = load_true_quant_model(args.model_path, args.true_quant_path,
-                                      args.group_size,
-                                      fp16_main=args.fp16_main)
+        model = load_true_quant_model(
+            args.model_path, args.true_quant_path, args.group_size,
+            kernel=args.kernel, fp16_main=args.fp16_main
+        )
     elif args.quantizers_path:
-        model = load_quantizers_model(args.model_path, args.quantizers_path,
-                                      args.group_size, asym=args.asym,
-                                      fp16_main=args.fp16_main)
+        # quantizers 路径暂只支持 w2（w4 的 quantizers 格式相同，但需测试）
+        if args.kernel == "w4":
+            raise NotImplementedError("--quantizers_path with --kernel w4 not yet supported")
+        model = load_quantizers_model(
+            args.model_path, args.quantizers_path,
+            args.group_size, asym=args.asym,
+            fp16_main=args.fp16_main
+        )
     else:
         raise ValueError("必须指定 --true_quant_path 或 --quantizers_path")
 
@@ -601,7 +682,8 @@ def main():
     if args.benchmark:
         if args.compile:
             maybe_compile(model)
-        print("\n======== Speed: W2A16 ========")
+        kernel_label = "W4A16" if args.kernel == "w4" else "W2A16"
+        print(f"\n======== Speed: {kernel_label} ========")
         q_speed = benchmark_speed(
             model, tokenizer, args.prompt,
             max_new_tokens=args.benchmark_new_tokens,
@@ -611,14 +693,14 @@ def main():
         )
         q_legacy = None
         if args.benchmark_legacy:
-            print("\n-- W2A16 legacy (max_length=40 + bf16 autocast) --")
+            print(f"\n-- {kernel_label} legacy (max_length=40 + bf16 autocast) --")
             q_legacy = benchmark_speed_legacy(
                 model, tokenizer, args.prompt, max_length=40,
                 repeats=args.benchmark_repeats, autocast_dtype=torch.bfloat16,
             )
         q_prefill = None
         if args.benchmark_prefill:
-            print("\n-- W2A16 prefill --")
+            print(f"\n-- {kernel_label} prefill --")
             seq_lens = tuple(int(x) for x in args.prefill_lens.split(",") if x.strip())
             q_prefill = benchmark_prefill(
                 model, tokenizer, seq_lens=seq_lens,
@@ -662,7 +744,7 @@ def main():
         print(f"  FP    : e2e {fp_speed['e2e_ms']:.2f} ms, "
               f"per-token {fp_speed['per_token_ms']:.2f} ms, "
               f"peak_mem {fp_speed['peak_mem_gb']:.2f} GB")
-        print(f"  W2A16 : e2e {q_speed['e2e_ms']:.2f} ms, "
+        print(f"  {kernel_label} : e2e {q_speed['e2e_ms']:.2f} ms, "
               f"per-token {q_speed['per_token_ms']:.2f} ms, "
               f"peak_mem {q_speed['peak_mem_gb']:.2f} GB")
         print(f"  Speedup (e2e)   = {fp_speed['e2e_ms'] / q_speed['e2e_ms']:.2f}x")
