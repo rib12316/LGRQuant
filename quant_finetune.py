@@ -713,12 +713,13 @@ def main(args):
             torch.save(extra_sd, extra_path)
             print(f"finetuned ln/bias saved to {extra_path}")
     
-    # # 恢复原始层并保存最终的 scale 和 zero
-    # quantizers = recover_original_layers(model, quantizers, module_to_quantizer, original_dtype, args)
-
-    # save_quant_model(args, model, quantizers, prefix="model.layers.")
-    # save_dir = args.out_path if args.out_path is not None else "outputs"
-    # print(f"model saved to {save_dir}")
+    # 恢复原始层并保存 true_quant.pth（结构与 Stage 1 完全一致）
+    quantizers = recover_original_layers(
+        model, quantizers, module_to_quantizer, original_dtype, args
+    )
+    if trainer.is_world_process_zero():
+        save_quant_model(args, model, quantizers, prefix="model.layers.")
+        print(f"[Stage2] true_quant.pth saved to {args.out_path or '.'}")
 
 
 if __name__ == "__main__":
