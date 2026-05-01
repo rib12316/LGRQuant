@@ -39,14 +39,13 @@ class LinearW4A16(nn.Module):
         orig_dtype = x.dtype
         x_fp16 = x if x.dtype == torch.float16 else x.to(torch.float16)
 
-        # marlin.mul 输出写到预分配的 C
-        out = torch.empty(x_fp16.shape[:-1] + (self.n,),
-                          dtype=torch.float16, device=x_fp16.device)
-
-        # thread_k/thread_n 选择：根据测试，(64, 256) 是常用配置
-        # workspace size: n // 128 * 16
-        marlin.mul(x_fp16, self.qweight, out, self.scales,
-                   self.workspace, 64, 256, -1)
+        # marlin.mul 只接受 2D (m, k)，多维 batch 需要 view 展平
+        out_shape = x_fp16.shape[:-1] + (self.n,)
+        out = torch.empty(out_shape, dtype=torch.float16, device=x_fp16.device)
+        marlin.mul(x_fp16.reshape(-1, x_fp16.shape[-1]),
+                   self.qweight,
+                   out.reshape(-1, self.n),
+                   self.scales, self.workspace)
 
         if self.bias is not None:
             out = out + self.bias
@@ -68,33 +67,31 @@ def convert_int8_to_marlin(int8_w: torch.Tensor, fp32_scale: torch.Tensor,
     """
     k, n = int8_w.shape
     gs = group_size if group_size > 0 else k
+    marlin_gs = group_size if group_size > 0 else -1  # marlin 只接受 -1 或 128
     assert k % gs == 0, f"k={k} 不能被 group_size={gs} 整除"
 
     DEV = int8_w.device
 
     # 1) 反量化为 fp16 dense weight（marlin.pack 需要输入 fp16 Linear）
-    # scale 扩展: [groups, n] -> [k, n]
+    # scale: [groups, n], 扩展到 [k, n]
     scale_expanded = fp32_scale.to(torch.float16).repeat_interleave(gs, dim=0)
     w_fp16 = int8_w.to(torch.float16) * scale_expanded  # [k, n]
 
     # 2) 构造临时 nn.Linear（weight 布局 [out, in]）
     temp_linear = nn.Linear(k, n, bias=False)
-    temp_linear.weight.data = w_fp16.t().contiguous().cpu()
+    temp_linear.weight.data = w_fp16.t().contiguous()  # [n, k] fp16
+    temp_linear = temp_linear.half().cuda()
 
     # 3) marlin pack
-    # scales 需要转置为 [n, groups] 传给 pack
-    scales_fp16 = fp32_scale.to(torch.float16).t().contiguous()  # [n, groups]
+    # pack(linear, scales) 期望 scales 形状 (n, groups) = (n, k//gs)
+    # （marlin 内部做 s = scales.t() 变成 (groups, n) 再 broadcast）
+    # fp32_scale 是 [groups, n]，需要转置为 [n, groups]
+    scales_fp16 = fp32_scale.to(torch.float16).t().contiguous().cuda()  # [n, groups]
 
-    mlayer = marlin.Layer(k, n, groupsize=gs).cuda()
-    mlayer.B = torch.empty((k // 16, n * 16 // 8), dtype=torch.int, device=DEV)
-    mlayer.s = torch.empty((k // gs, n), dtype=torch.half, device=DEV)
+    mlayer = marlin.Layer(k, n, groupsize=marlin_gs).cuda()
+    mlayer.pack(temp_linear, scales_fp16)
 
-    mlayer.pack(temp_linear.cuda(), scales_fp16.cuda())
-
-    # 4) 创建 workspace
-    workspace = torch.zeros(n // 128 * 16, device=DEV)
-
-    return mlayer.B, mlayer.s, workspace
+    return mlayer.B, mlayer.s, mlayer.workspace
 
 
 def _prewarm_w4a16(model):
@@ -106,6 +103,7 @@ def _prewarm_w4a16(model):
             m.qweight, m.scales, m.workspace = convert_int8_to_marlin(
                 m.weight, m.scales, m.group_size
             )
+            m.weight = None  # 释放原始 int8 权重，节省内存
             if m.bias is not None:
                 m.bias = m.bias.to(torch.float16).contiguous()
             m.weight_processed = True

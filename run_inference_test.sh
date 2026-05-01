@@ -17,7 +17,7 @@ if [ "$KERNEL" = "w2" ]; then
     ASYM_FLAG="--asym"
 elif [ "$KERNEL" = "w4" ]; then
     QUANT_PT=${QUANT_PT:-/data2/xx_llms/LGRQuant_fast/w4/stage2/true_quant.pth}
-    GROUP_SIZE=${GROUP_SIZE:-128}
+    GROUP_SIZE=${GROUP_SIZE:--1}
     ASYM_FLAG=""
 else
     echo "ERROR: KERNEL must be 'w2' or 'w4'"

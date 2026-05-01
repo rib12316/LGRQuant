@@ -1,97 +1,308 @@
-# LGRQuant 统一量化流水线
+# LGRQuant
 
-基于 decoupleQ + PTQ1.61 的 4 阶段 LLM 量化流水线，所有文件自包含在本目录中。
+LLM weight-only quantization toolkit supporting **W2A16** (2-bit) and **W4A16** (4-bit) quantization with high-performance CUDA inference kernels.
 
-## 目录结构
+Built on [DecoupleQ](https://github.com/ByteDance-Seed/decoupleQ) (W2) and [Marlin](https://github.com/IST-DASLab/marlin) (W4).
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+## Features
+
+- **W2A16 quantization** — 2-bit asymmetric, group_size=64, via DecoupleQ custom CUDA kernel
+- **W4A16 quantization** — 4-bit symmetric, per-channel, via Marlin FP16xINT4 kernel
+- **Full 4-stage pipeline** (W2): ARQ block-wise training → E2E distillation → restorative LoRA → second-round quantization
+- **Fast 2-stage pipeline** (W4): ARQ block-wise training → E2E distillation
+- **Unified inference script** with text generation, perplexity evaluation, zero-shot benchmarks (lm-eval), and speed profiling
+
+## Requirements
+
+| Component | Requirement |
+|-----------|-------------|
+| GPU | NVIDIA with compute capability >= 8.0 (Ampere / Ada / Hopper) |
+| CUDA | >= 11.8 |
+| cmake | >= 3.21 (for building the W2 kernel) |
+| conda | Miniconda or Anaconda |
+| Disk | ~20 GB for a 3B model + quantization outputs |
+
+Tested on NVIDIA L40S (48 GB) with CUDA 12.1.
+
+## Installation
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/<your-org>/LGRQuant.git
+cd LGRQuant
+```
+
+### 2. Create conda environments
+
+The project uses two conda environments with different PyTorch versions.
+
+#### Environment 1: `dq_xx` (Stage 1 quantization + all inference)
+
+```bash
+conda create -n dq_xx python=3.9 -y
+conda activate dq_xx
+
+pip install torch==2.1.0 --index-url https://download.pytorch.org/whl/cu121
+pip install transformers==4.37.0 \
+            datasets==3.6.0 \
+            accelerate==1.10.1 \
+            scipy==1.13.1 \
+            numpy==1.26.3 \
+            safetensors==0.6.2 \
+            sentencepiece==0.2.1 \
+            lm-eval==0.4.4 \
+            peft==0.9.0
+```
+
+#### Environment 2: `ptq1.61` (Stage 2 E2E distillation + LoRA fine-tuning)
+
+```bash
+conda create -n ptq1.61 python=3.10 -y
+conda activate ptq1.61
+
+pip install torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 --index-url https://download.pytorch.org/whl/cu121
+pip install transformers==4.40.0 \
+            datasets==3.0.1 \
+            accelerate==1.10.1 \
+            scipy==1.15.3 \
+            numpy==2.2.6 \
+            safetensors==0.6.2 \
+            sentencepiece==0.2.1 \
+            lm-eval==0.4.4 \
+            peft==0.11.0
+```
+
+### 3. Build the W2 CUDA kernel (decoupleQ_kernels)
+
+The W2 inference kernel must be compiled from the [DecoupleQ](https://github.com/ByteDance-Seed/decoupleQ) repository.
+
+```bash
+# Clone DecoupleQ (outside LGRQuant)
+git clone https://github.com/ByteDance-Seed/decoupleQ.git
+cd decoupleQ
+
+# Pull submodules (cutlass + TensorRT-LLM dependencies)
+git submodule update --init
+```
+
+Edit `build.sh` to match your system paths:
+
+```bash
+# In build.sh, update these variables:
+export TORCH_CUDA_ARCH_LIST="8.0+PTX"   # adjust for your GPU
+cmake -DCMAKE_PREFIX_PATH=<path-to-torch> \
+    -DDECOUPLEQ_TORCH_HOME=<path-to-torch> \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DDECOUPLEQ_CUDA_HOME=/usr/local/cuda \
+    -DDECOUPLEQ_CUDNN_HOME=/usr/local/cuda ..
+```
+
+To find your torch path:
+
+```bash
+conda activate dq_xx
+python -c "import torch; print(torch.utils.cmake_prefix_path)"
+```
+
+Build and copy the kernel:
+
+```bash
+bash build.sh
+cp decoupleQ/decoupleQ_kernels.so <path-to-LGRQuant>/decoupleQ/
+```
+
+### 4. Install the Marlin W4 kernel
+
+Marlin is included in the `marlin_ist/` directory. Install it into the `dq_xx` environment:
+
+```bash
+conda activate dq_xx
+cd <path-to-LGRQuant>/marlin_ist
+pip install .
+cd ..
+```
+
+Verify the installation:
+
+```bash
+python -c "import marlin; print('Marlin OK')"
+```
+
+> **Note:** Marlin requires compute capability >= 8.0 and CUDA >= 11.8. The `pip install .` step compiles CUDA extensions, so `nvcc` must be available and match your PyTorch CUDA version.
+
+## Quick Start
+
+### Download a base model
+
+```bash
+# Example: Qwen2.5-3B
+# Download from HuggingFace to a local directory, e.g. /data/models/Qwen2.5-3B
+```
+
+### W2 Full Pipeline (4-stage)
+
+The full pipeline runs ARQ block-wise training, E2E distillation, restorative LoRA, and a second round of quantization. The script automatically switches between conda environments.
+
+```bash
+BASE_MODEL=/data/models/Qwen2.5-3B \
+GPU_ID=0 \
+bash pipeline.sh
+```
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `BASE_MODEL` | `/data2/llms/Qwen2.5-3b` | Path to the HuggingFace model |
+| `GPU_ID` | `0` | GPU device ID |
+| `GROUP_SIZE` | `64` | Quantization group size |
+| `OUT_ROOT` | `/data2/xx_llms/LGRQuant_output` | Output root directory |
+| `RUN_STAGE1` | `1` | Run Stage 1 (ARQ block-wise) |
+| `RUN_STAGE2` | `1` | Run Stage 2 (E2E distillation) |
+| `RUN_STAGE3` | `1` | Run Stage 3 (LoRA + merge) |
+| `RUN_STAGE4` | `1` | Run Stage 4 (second-round quantization) |
+
+### W4 Fast Pipeline (2-stage)
+
+The fast pipeline runs only ARQ block-wise training and E2E distillation. Suitable for 4-bit quantization where LoRA restoration is not needed.
+
+```bash
+BASE_MODEL=/data/models/Qwen2.5-3B \
+GPU_ID=0 \
+WBITS=4 \
+bash pipeline_fast.sh
+```
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `BASE_MODEL` | `/data2/llms/Qwen2.5-3b` | Path to the HuggingFace model |
+| `GPU_ID` | `0` | GPU device ID |
+| `WBITS` | `2` | Bit width: `2` or `4` |
+| `GROUP_SIZE` | `64` (W2) / `-1` (W4) | Group size (`-1` = per-channel) |
+| `OUT_ROOT` | `/data2/xx_llms/LGRQuant_fast` | Output root directory |
+
+## Inference & Evaluation
+
+A unified script handles both W2 and W4 inference, including text generation, perplexity, zero-shot evaluation, and speed benchmarking.
+
+```bash
+# W2 inference
+bash run_inference_test.sh
+
+# W4 inference (Marlin)
+KERNEL=w4 bash run_inference_test.sh
+```
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KERNEL` | `w2` | Kernel type: `w2` or `w4` |
+| `MODEL_PATH` | `/data2/llms/Qwen2.5-3b` | Path to the base HuggingFace model |
+| `QUANT_PT` | *(auto-set by KERNEL)* | Path to `true_quant.pth` checkpoint |
+| `GROUP_SIZE` | `64` (W2) / `-1` (W4) | Group size |
+| `CUDA_VISIBLE_DEVICES` | `0` | GPU device |
+
+The script runs:
+1. **Text generation** — sample output to verify the model is not producing garbage
+2. **Perplexity** — WikiText-2 PPL evaluation
+3. **Zero-shot tasks** — piqa, hellaswag, winogrande, boolq via lm-eval
+4. **Speed benchmark** — token generation throughput and memory usage vs FP16 baseline
+
+### W4 Acceptance Targets
+
+For W4 quantization, use the validation script to check memory and speed targets:
+
+```bash
+bash tools/check_w4_targets.sh <path-to-inference-log>
+```
+
+Targets:
+- Memory ratio (quantized / FP16) <= 0.50
+- Token generation speedup >= 1.10x
+
+## Project Structure
 
 ```
 LGRQuant/
-├── pipeline.sh              # 主控脚本
-├── llama.py                 # Stage 1/4: ARQ + 逐块训练
-├── quant_finetune.py        # Stage 2/4: E2E 蒸馏
-├── restorative_lora.py      # Stage 3a: 恢复性 LoRA 微调
-├── test_perplexity.py       # Stage 3b: LoRA 合并
-├── data_utils.py            # llama/quant_finetune 数据工具
-├── datautils.py             # 合并版数据工具（含 get_qat_dataset）
-├── pp_utils.py              # perplexity 评估工具
-└── decoupleQ/               # decoupleQ 核心包
-    ├── quant.py
-    ├── moq_quant.py
-    ├── linear_w2a16.py
-    └── decoupleQ_kernels.so
+├── pipeline.sh                 # W2 full 4-stage pipeline
+├── pipeline_fast.sh            # W2/W4 fast 2-stage pipeline
+├── run_inference_test.sh       # Unified inference & evaluation script
+│
+├── llama.py                    # Stage 1: ARQ block-wise quantization
+├── quant_finetune.py           # Stage 2: E2E knowledge distillation
+├── restorative_lora.py         # Stage 3a: Restorative LoRA fine-tuning
+├── test_perplexity.py          # Stage 3b: LoRA merge + perplexity test
+├── inference_test.py           # Inference: generation, PPL, lm-eval, benchmark
+│
+├── data_utils.py               # Data loading utilities
+├── datautils.py                # Extended data utilities (get_loaders)
+├── pp_utils.py                 # Perplexity evaluation utilities
+│
+├── decoupleQ/                  # Core quantization package
+│   ├── quant.py                # DecoupleQ algorithm (ARQ, block training)
+│   ├── moq_quant.py            # Quantizer implementation
+│   ├── linear_w2a16.py         # W2A16 inference layer (DecoupleQ kernel)
+│   ├── linear_w4a16.py         # W4A16 inference layer (Marlin kernel)
+│   └── decoupleQ_kernels.so    # Compiled W2 CUDA kernel (user-built)
+│
+├── marlin_ist/                 # Marlin FP16xINT4 kernel (included)
+│   ├── marlin/                 # Kernel source
+│   ├── setup.py                # pip install .
+│   └── README.md
+│
+└── tools/                      # Testing & validation
+    ├── test_marlin_smoke.py    # Marlin installation smoke test
+    ├── test_linear_w4a16.py    # W4A16 layer unit tests
+    └── check_w4_targets.sh     # W4 acceptance criteria checker
 ```
 
-## 运行方式
+## Pipeline Details
 
-```bash
-cd /data1/xx/LGRQuant
-bash pipeline.sh
+### W2 Full Pipeline (4 stages)
+
+| Stage | Script | Conda Env | Description | Output |
+|-------|--------|-----------|-------------|--------|
+| 1 | `llama.py` | `dq_xx` | ARQ alternating optimization + block-wise training | `true_quant.pth` |
+| 2 | `quant_finetune.py` | `ptq1.61` | End-to-end knowledge distillation with teacher model | `true_quant.pth` (refined) |
+| 3a | `restorative_lora.py` | `ptq1.61` | LoRA fine-tuning to restore accuracy | LoRA adapters |
+| 3b | `test_perplexity.py` | `ptq1.61` | Merge LoRA weights into base model | Merged model |
+| 4 | `llama.py` + `quant_finetune.py` | `dq_xx` → `ptq1.61` | Second-round quantization on merged model | Final `true_quant.pth` |
+
+### W4 Fast Pipeline (2 stages)
+
+| Stage | Script | Conda Env | Description | Output |
+|-------|--------|-----------|-------------|--------|
+| 1 | `llama.py` | `dq_xx` | ARQ block-wise training (4-bit symmetric, per-channel) | `true_quant.pth` |
+| 2 | `quant_finetune.py` | `ptq1.61` | E2E distillation (refines scales, keeps int weights) | `true_quant.pth` (refined) |
+
+The W4 path uses symmetric quantization (no zero point) and per-channel scales (`group_size=-1`), which maps directly to Marlin's optimized FP16xINT4 GEMM kernel for inference.
+
+## Acknowledgements
+
+- [DecoupleQ](https://github.com/ByteDance-Seed/decoupleQ) (ByteDance) — W2 quantization algorithm and CUDA kernel
+- [Marlin](https://github.com/IST-DASLab/marlin) (IST Austria) — W4 FP16xINT4 inference kernel
+- [GPTQ](https://github.com/IST-DASLab/gptq) — foundational quantization framework
+
+## Citation
+
+If you use this work, please cite:
+
+```bibtex
+@article{guo2024decoupleq,
+  title={decoupleQ: Towards 2-bit Post-Training Uniform Quantization via decoupling Parameters into Integer and Floating Points},
+  author={Guo, Yi and Kong, Fanliu and Li, Xiaoyang and Li, Hui and Chen, Wei and Tian, Xiaogang and Cai, Jinping and Zhang, Yang and Liu, Shouda},
+  journal={arXiv preprint arXiv:2404.12759},
+  year={2024}
+}
+
+@article{frantar2024marlin,
+  title={MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models},
+  author={Frantar, Elias and Castro, Roberto L and Chen, Jiale and Hoefler, Torsten and Alistarh, Dan},
+  journal={arXiv preprint arXiv:2408.11743},
+  year={2024}
+}
 ```
 
-## 环境依赖
+## License
 
-- **Stage 1 / Stage 4a** (`llama.py`): `dq_xx` conda 环境
-- **Stage 2 / Stage 3 / Stage 4b** (`quant_finetune.py`, `restorative_lora.py`): `ptq1.61` conda 环境
-
-脚本会自动切换环境，无需手动操作。
-
-## 可调参数
-
-通过环境变量覆盖默认值：
-
-```bash
-BASE_MODEL=/data2/xx_llms/Qwen2.5-3B \
-GPU_ID=0 \
-GROUP_SIZE=64 \
-OUT_ROOT=/data2/xx_llms/LGRQuant_output \
-bash pipeline.sh
-```
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `BASE_MODEL` | `/data2/llms/Qwen2.5-3b` | 待量化基座模型 |
-| `GPU_ID` | `0` | 使用的 GPU 编号 |
-| `GROUP_SIZE` | `64` | 量化分组大小 |
-| `OUT_ROOT` | `/data2/xx_llms/LGRQuant_output` | 输出根目录 |
-| `RUN_STAGE1` | `1` | 是否运行 Stage 1 |
-| `RUN_STAGE2` | `1` | 是否运行 Stage 2 |
-| `RUN_STAGE3` | `1` | 是否运行 Stage 3 |
-| `RUN_STAGE4` | `1` | 是否运行 Stage 4 |
-
-## 4 阶段流程
-
-1. **Stage 1 — ARQ + 逐块训练**
-   - 环境: `dq_xx`
-   - 输出: `$OUT_ROOT/stage1_arq_block/true_quant.pth`
-   - 监控: 交替优化 + Block 训练 分别记录显存峰值和时间
-
-2. **Stage 2 — E2E 蒸馏**
-   - 环境: `ptq1.61`
-   - 输入: Stage 1 的 `true_quant.pth`
-   - 输出: `$OUT_ROOT/stage2_e2e/quantizers.pth`
-
-3. **Stage 3 — 恢复性 LoRA + 合并**
-   - 3a: LoRA 微调 (`restorative_lora.py`)
-   - 3b: LoRA 合并 (`test_perplexity.py`)
-   - 环境: `ptq1.61`
-   - 输出: `$OUT_ROOT/stage3_lora/merged/`
-
-4. **Stage 4 — 第二轮量化**
-   - 4a: `llama.py` + `--second_quant`
-   - 4b: `quant_finetune.py`
-   - 输入: Stage 3b 合并后的模型
-   - 输出: `$OUT_ROOT/stage4_second_quant/` 及 `${OUT_STAGE4}_e2e/`
-
-## 监控与汇总
-
-运行结束后自动生成 `summary_report.txt`，包含：
-
-- 4 个核心模块的耗时（HH:MM:SS）
-- 4 个核心模块的峰值显存（MB）
-
-详细日志保存在 `logs/` 目录：
-- `stage1.log` — llama.py 完整输出
-- `stage2.log` — quant_finetune.py 完整输出
-- `stage3a_lora.log` — restorative_lora.py 完整输出
-- `stage3b_merge.log` — test_perplexity.py 完整输出
-- `stage4a.log` / `stage4b.log` — Stage 4 日志
+This project is licensed under the [Apache License 2.0](LICENSE).

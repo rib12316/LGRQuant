@@ -19,12 +19,12 @@ OUT_ROOT="${OUT_ROOT:-/data2/xx_llms/LGRQuant_fast}"
 # 根据 WBITS 设置量化参数
 if [ "$WBITS" = "2" ]; then
     GS=64
-    ASYM_FLAG="--asym"
-    QF_ASYM_FLAG="--asym"
+    S1_SYM_FLAG=""          # llama.py 默认 asym（不传 --sym）
+    QF_ASYM_FLAG="--asym"   # quant_finetune.py 用 --asym
 elif [ "$WBITS" = "4" ]; then
-    GS=128
-    ASYM_FLAG=""
-    QF_ASYM_FLAG=""
+    GS=-1                    # per-channel（group quant 不支持 sym）
+    S1_SYM_FLAG="--sym"     # llama.py 显式传 --sym
+    QF_ASYM_FLAG=""          # quant_finetune.py 不传 --asym = sym
 else
     echo "ERROR: WBITS must be 2 or 4"
     exit 1
@@ -100,7 +100,7 @@ python3 -u "${SCRIPT_DIR}/llama.py" \
     --save \
     --save_true_only \
     --out_path "$OUT_S1" \
-    ${ASYM_FLAG} >> "$S1_LOG" 2>&1 &
+    ${S1_SYM_FLAG} >> "$S1_LOG" 2>&1 &
 PID1=$!
 
 monitor_simple "$PID1" "$MEM_S1"
